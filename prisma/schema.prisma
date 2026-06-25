@@ -1,0 +1,626 @@
+// ============================================================================
+//  Schema Prisma — ERP Financeiro (PF + PJ, multi-moeda, multi-entidade)
+// ----------------------------------------------------------------------------
+//  Notas importantes sobre SQLite:
+//   - O conector SQLite do Prisma NÃO suporta `enum` nem o tipo `Json`.
+//     Por isso todos os campos "enum" são `String` com valores documentados
+//     em comentários e validados via uniões de tipo em src/lib/constants.ts.
+//   - Valores monetários e taxas usam `Decimal` (precisão exata, via decimal.js).
+//   - Campos de "data pura" são `DateTime` armazenados à meia-noite.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+//  Autenticação e usuários
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  ownedEntities       Entity[]           @relation("EntityOwner")
+  memberships         EntityMembership[]
+  sessions            Session[]
+  auditLogs           AuditLog[]
+  attachments         Attachment[]
+  createdTransactions Transaction[]      @relation("TransactionCreatedBy")
+  importBatches       ImportBatch[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+//  Entidades financeiras (pessoa física / jurídica) e permissões
+// ---------------------------------------------------------------------------
+
+/// type: "PF" | "PJ"
+/// taxIdType: "CPF" | "CNPJ" | "NIF" | "EIN" | "VAT" | "OTHER"
+model Entity {
+  id           String   @id @default(cuid())
+  ownerId      String
+  name         String
+  type         String // "PF" | "PJ"
+  taxIdType    String? // "CPF" | "CNPJ" | "NIF" | "EIN" | "VAT" | "OTHER"
+  taxId        String?
+  baseCurrency String   @default("BRL")
+  country      String   @default("BR")
+  color        String   @default("#2563eb")
+  notes        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  owner               User                @relation("EntityOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  memberships         EntityMembership[]
+  accounts            Account[]
+  categories          Category[]
+  tags                Tag[]
+  contacts            Contact[]
+  costCenters         CostCenter[]
+  projects            Project[]
+  transactions        Transaction[]
+  recurringRules      RecurringRule[]
+  installmentPlans    InstallmentPlan[]
+  budgets             Budget[]
+  invoices            Invoice[]
+  reminders           Reminder[]
+  attachments         Attachment[]
+  auditLogs           AuditLog[]
+  categorizationRules CategorizationRule[]
+  importBatches       ImportBatch[]
+  scenarios           ProjectionScenario[]
+
+  @@index([ownerId])
+}
+
+/// role: "OWNER" | "ADMIN" | "EDITOR" | "VIEWER"
+model EntityMembership {
+  id        String   @id @default(cuid())
+  userId    String
+  entityId  String
+  role      String   @default("EDITOR")
+  createdAt DateTime @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entity Entity @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, entityId])
+  @@index([entityId])
+}
+
+// ---------------------------------------------------------------------------
+//  Moedas e câmbio
+// ---------------------------------------------------------------------------
+
+model Currency {
+  code     String  @id // ISO 4217: "BRL", "USD", "EUR", "BTC" (extensível)
+  name     String
+  symbol   String
+  decimals Int     @default(2)
+  isCrypto Boolean @default(false)
+}
+
+/// source: "MANUAL" | "AUTO" | "HISTORICAL"
+/// Taxas históricas NUNCA são sobrescritas — cada (base,quote,date,source) é único.
+model ExchangeRate {
+  id            String   @id @default(cuid())
+  baseCurrency  String
+  quoteCurrency String
+  rate          Decimal // 1 baseCurrency = rate quoteCurrency
+  date          DateTime
+  source        String   @default("MANUAL")
+  createdAt     DateTime @default(now())
+
+  @@unique([baseCurrency, quoteCurrency, date, source])
+  @@index([baseCurrency, quoteCurrency, date])
+}
+
+// ---------------------------------------------------------------------------
+//  Contas financeiras
+// ---------------------------------------------------------------------------
+
+/// type: "CHECKING" | "SAVINGS" | "CASH" | "CREDIT_CARD" | "PREPAID_CARD"
+///       | "DIGITAL" | "INTERNATIONAL" | "INVESTMENT" | "CRYPTO"
+/// ownership: "PF" | "PJ"
+/// status: "ACTIVE" | "INACTIVE" | "ARCHIVED"
+model Account {
+  id             String   @id @default(cuid())
+  entityId       String
+  name           String
+  type           String
+  institution    String?
+  currency       String   @default("BRL")
+  initialBalance Decimal  @default(0)
+  ownership      String   @default("PF") // "PF" | "PJ"
+  country        String   @default("BR")
+  status         String   @default("ACTIVE")
+  creditLimit    Decimal? // para cartões de crédito
+  closingDay     Int? // dia de fechamento da fatura (cartões)
+  dueDay         Int? // dia de vencimento da fatura (cartões)
+  notes          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  entity              Entity            @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  sourceTransactions  Transaction[]     @relation("SourceAccount")
+  destTransactions    Transaction[]     @relation("DestAccount")
+  ruleSource          RecurringRule[]   @relation("RuleSourceAccount")
+  ruleDest            RecurringRule[]   @relation("RuleDestAccount")
+  installmentPlans    InstallmentPlan[]
+  invoices            Invoice[]
+  balanceSnapshots    BalanceSnapshot[]
+  importBatches       ImportBatch[]
+
+  @@index([entityId])
+}
+
+// ---------------------------------------------------------------------------
+//  Classificação: categorias, tags, contatos, centros de custo, projetos
+// ---------------------------------------------------------------------------
+
+/// kind: "INCOME" | "EXPENSE" | "TRANSFER" | "BOTH"
+model Category {
+  id        String   @id @default(cuid())
+  entityId  String
+  name      String
+  kind      String   @default("BOTH")
+  parentId  String?
+  color     String   @default("#64748b")
+  icon      String?
+  isSystem  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  entity              Entity               @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  parent              Category?            @relation("CategoryTree", fields: [parentId], references: [id])
+  children            Category[]           @relation("CategoryTree")
+  transactions        Transaction[]
+  recurringRules      RecurringRule[]
+  installmentPlans    InstallmentPlan[]
+  budgets             Budget[]
+  categorizationRules CategorizationRule[]
+
+  @@index([entityId])
+}
+
+model Tag {
+  id        String        @id @default(cuid())
+  entityId  String
+  name      String
+  color     String        @default("#64748b")
+  createdAt DateTime      @default(now())
+  entity    Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transactions Transaction[]
+
+  @@unique([entityId, name])
+  @@index([entityId])
+}
+
+/// type: "CUSTOMER" | "SUPPLIER" | "BOTH"
+model Contact {
+  id        String   @id @default(cuid())
+  entityId  String
+  name      String
+  type      String   @default("BOTH")
+  taxId     String?
+  email     String?
+  phone     String?
+  notes     String?
+  createdAt DateTime @default(now())
+
+  entity           Entity            @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transactions     Transaction[]
+  recurringRules   RecurringRule[]
+  installmentPlans InstallmentPlan[]
+
+  @@index([entityId])
+}
+
+model CostCenter {
+  id        String   @id @default(cuid())
+  entityId  String
+  name      String
+  code      String?
+  createdAt DateTime @default(now())
+
+  entity         Entity          @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transactions   Transaction[]
+  recurringRules RecurringRule[]
+
+  @@index([entityId])
+}
+
+/// status: "ACTIVE" | "DONE" | "ARCHIVED"
+model Project {
+  id        String   @id @default(cuid())
+  entityId  String
+  name      String
+  code      String?
+  status    String   @default("ACTIVE")
+  createdAt DateTime @default(now())
+
+  entity         Entity          @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transactions   Transaction[]
+  recurringRules RecurringRule[]
+
+  @@index([entityId])
+}
+
+// ---------------------------------------------------------------------------
+//  Lançamentos financeiros (núcleo)
+// ---------------------------------------------------------------------------
+
+/// type: "INCOME" | "EXPENSE" | "TRANSFER" | "FX_CONVERSION" | "INVOICE_PAYMENT"
+///       | "REVERSAL" | "REFUND" | "BALANCE_ADJUSTMENT" | "CAPITAL_CONTRIBUTION"
+///       | "PARTNER_WITHDRAWAL" | "PROFIT_DISTRIBUTION" | "PRO_LABORE"
+///       | "INTERCOMPANY_LOAN"
+/// transferKind (apenas PF<->PJ): "CONTRIBUTION" | "LOAN" | "WITHDRAWAL"
+///       | "PRO_LABORE" | "REIMBURSEMENT" | "PROFIT_DISTRIBUTION"
+/// status: "PLANNED" | "CONFIRMED" | "RECONCILED" | "CANCELED" | "OVERDUE"
+/// invoiceRole: "CHARGE" | "PAYMENT" (quando vinculado a fatura)
+model Transaction {
+  id              String   @id @default(cuid())
+  entityId        String
+  type            String
+  description     String
+  status          String   @default("CONFIRMED")
+  transferKind    String?
+
+  sourceAccountId String?
+  destAccountId   String?
+  categoryId      String?
+  costCenterId    String?
+  projectId       String?
+  contactId       String?
+
+  competenceDate  DateTime
+  dueDate         DateTime?
+  paymentDate     DateTime?
+
+  // Valor que sai da conta de origem (ou principal do lançamento)
+  originalAmount  Decimal
+  originalCurrency String  @default("BRL")
+  // Valor que chega na conta de destino (transferências/conversões entre moedas)
+  destAmount      Decimal?
+  destCurrency    String?
+  // Taxa de câmbio aplicada (origem -> destino, ou origem -> moeda base)
+  exchangeRate    Decimal?
+  // Valor convertido para a moeda base da entidade (para relatórios consolidados)
+  convertedAmount Decimal
+  convertedCurrency String @default("BRL")
+  // Valor previsto preservado quando o realizado difere (previsto x realizado)
+  plannedAmount   Decimal?
+
+  fees            Decimal  @default(0)
+  taxes           Decimal  @default(0)
+  // Componentes de uma conversão cambial
+  spread          Decimal  @default(0)
+  fxDifference    Decimal  @default(0)
+
+  notes           String?
+
+  recurringRuleId   String?
+  installmentPlanId String?
+  installmentNumber Int?
+  invoiceId         String?
+  invoiceRole       String?
+  importBatchId     String?
+  externalId        String? // id do extrato importado (OFX/CSV) p/ conciliação
+  reconciledAt      DateTime?
+  createdById       String?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  entity          Entity           @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  sourceAccount   Account?         @relation("SourceAccount", fields: [sourceAccountId], references: [id])
+  destAccount     Account?         @relation("DestAccount", fields: [destAccountId], references: [id])
+  category        Category?        @relation(fields: [categoryId], references: [id])
+  costCenter      CostCenter?      @relation(fields: [costCenterId], references: [id])
+  project         Project?         @relation(fields: [projectId], references: [id])
+  contact         Contact?         @relation(fields: [contactId], references: [id])
+  recurringRule   RecurringRule?   @relation(fields: [recurringRuleId], references: [id])
+  installmentPlan InstallmentPlan? @relation(fields: [installmentPlanId], references: [id])
+  invoice         Invoice?         @relation("InvoiceCharges", fields: [invoiceId], references: [id])
+  paidInvoice     Invoice?         @relation("InvoicePayment")
+  importBatch     ImportBatch?     @relation(fields: [importBatchId], references: [id])
+  createdBy       User?            @relation("TransactionCreatedBy", fields: [createdById], references: [id])
+  tags            Tag[]
+  attachments     Attachment[]
+  reminders       Reminder[]
+
+  @@index([entityId, status])
+  @@index([sourceAccountId])
+  @@index([destAccountId])
+  @@index([competenceDate])
+  @@index([dueDate])
+  @@index([recurringRuleId])
+  @@index([installmentPlanId])
+}
+
+// ---------------------------------------------------------------------------
+//  Recorrências (contas fixas) e parcelamentos
+// ---------------------------------------------------------------------------
+
+/// type: "INCOME" | "EXPENSE" | "TRANSFER" | "FX_CONVERSION"
+/// amountType: "FIXED" | "VARIABLE" | "ESTIMATED"
+/// frequency: "DAILY" | "WEEKLY" | "BIWEEKLY" | "MONTHLY" | "BIMONTHLY"
+///          | "QUARTERLY" | "SEMIANNUAL" | "ANNUAL" | "CUSTOM"
+/// weekendRule: "NONE" | "PREVIOUS_BUSINESS_DAY" | "NEXT_BUSINESS_DAY"
+/// status: "ACTIVE" | "PAUSED" | "ENDED"
+model RecurringRule {
+  id                String   @id @default(cuid())
+  entityId          String
+  description       String
+  type              String
+  amountType        String   @default("FIXED")
+  amount            Decimal?
+  currency          String   @default("BRL")
+
+  sourceAccountId   String?
+  destAccountId     String?
+  categoryId        String?
+  costCenterId      String?
+  projectId         String?
+  contactId         String?
+
+  frequency         String
+  interval          Int      @default(1) // multiplicador (ex.: a cada N dias/meses para CUSTOM)
+  startDate         DateTime
+  endDate           DateTime?
+  dueDay            Int? // dia do mês de vencimento (mensal+)
+  weekendRule       String   @default("NONE")
+  installmentsCount Int? // nº de ocorrências, se finito
+  reminderDaysBefore Int?
+  status            String   @default("ACTIVE")
+  lastGeneratedDate DateTime? // até quando já geramos ocorrências previstas
+  notes             String?
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  entity        Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  sourceAccount Account?      @relation("RuleSourceAccount", fields: [sourceAccountId], references: [id])
+  destAccount   Account?      @relation("RuleDestAccount", fields: [destAccountId], references: [id])
+  category      Category?     @relation(fields: [categoryId], references: [id])
+  costCenter    CostCenter?   @relation(fields: [costCenterId], references: [id])
+  project       Project?      @relation(fields: [projectId], references: [id])
+  contact       Contact?      @relation(fields: [contactId], references: [id])
+  transactions  Transaction[]
+  reminders     Reminder[]
+
+  @@index([entityId, status])
+}
+
+/// type: "INCOME" | "EXPENSE"
+/// status: "ACTIVE" | "CANCELED" | "COMPLETED"
+model InstallmentPlan {
+  id                String   @id @default(cuid())
+  entityId          String
+  description       String
+  type              String   @default("EXPENSE")
+  totalAmount       Decimal
+  currency          String   @default("BRL")
+  installmentsCount Int
+  firstDueDate      DateTime
+  frequency         String   @default("MONTHLY")
+  interval          Int      @default(1)
+  accountId         String?
+  categoryId        String?
+  contactId         String?
+  status            String   @default("ACTIVE")
+  notes             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  entity       Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  account      Account?      @relation(fields: [accountId], references: [id])
+  category     Category?     @relation(fields: [categoryId], references: [id])
+  contact      Contact?      @relation(fields: [contactId], references: [id])
+  installments Transaction[]
+
+  @@index([entityId, status])
+}
+
+// ---------------------------------------------------------------------------
+//  Faturas de cartão, orçamentos, lembretes
+// ---------------------------------------------------------------------------
+
+/// status: "OPEN" | "CLOSED" | "PAID"
+model Invoice {
+  id             String   @id @default(cuid())
+  entityId       String
+  accountId      String // cartão de crédito
+  referenceMonth String // "YYYY-MM"
+  closingDate    DateTime
+  dueDate        DateTime
+  totalAmount    Decimal  @default(0)
+  currency       String   @default("BRL")
+  status         String   @default("OPEN")
+  paymentTransactionId String? @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  entity             Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  account            Account       @relation(fields: [accountId], references: [id])
+  transactions       Transaction[] @relation("InvoiceCharges")
+  paymentTransaction Transaction?  @relation("InvoicePayment", fields: [paymentTransactionId], references: [id])
+
+  @@unique([accountId, referenceMonth])
+  @@index([entityId])
+}
+
+model Budget {
+  id         String   @id @default(cuid())
+  entityId   String
+  categoryId String?
+  month      String // "YYYY-MM"
+  amount     Decimal
+  currency   String   @default("BRL")
+  notes      String?
+  createdAt  DateTime @default(now())
+
+  entity   Entity    @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  category Category? @relation(fields: [categoryId], references: [id])
+
+  @@unique([entityId, categoryId, month])
+  @@index([entityId, month])
+}
+
+/// channel: "INAPP" | "EMAIL"
+model Reminder {
+  id              String   @id @default(cuid())
+  entityId        String
+  transactionId   String?
+  recurringRuleId String?
+  title           String
+  remindAt        DateTime
+  channel         String   @default("INAPP")
+  sent            Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  entity        Entity         @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transaction   Transaction?   @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  recurringRule RecurringRule? @relation(fields: [recurringRuleId], references: [id], onDelete: Cascade)
+
+  @@index([entityId, remindAt])
+}
+
+// ---------------------------------------------------------------------------
+//  Anexos, importação, auditoria, regras de categorização, projeção
+// ---------------------------------------------------------------------------
+
+model Attachment {
+  id           String   @id @default(cuid())
+  entityId     String
+  transactionId String?
+  fileName     String // nome em disco
+  originalName String
+  mimeType     String
+  size         Int
+  url          String // caminho público (/uploads/...)
+  ocrText      String?
+  uploadedById String?
+  createdAt    DateTime @default(now())
+
+  entity      Entity       @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  uploadedBy  User?        @relation(fields: [uploadedById], references: [id])
+
+  @@index([entityId])
+  @@index([transactionId])
+}
+
+/// source: "CSV" | "OFX" | "XLSX"
+/// status: "PENDING" | "RECONCILING" | "DONE"
+model ImportBatch {
+  id           String   @id @default(cuid())
+  entityId     String
+  accountId    String?
+  source       String   @default("CSV")
+  fileName     String
+  rowCount     Int      @default(0)
+  importedCount Int     @default(0)
+  duplicateCount Int    @default(0)
+  status       String   @default("PENDING")
+  importedById String?
+  createdAt    DateTime @default(now())
+
+  entity       Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  account      Account?      @relation(fields: [accountId], references: [id])
+  importedBy   User?         @relation(fields: [importedById], references: [id])
+  transactions Transaction[]
+
+  @@index([entityId])
+}
+
+/// action: "CREATE" | "UPDATE" | "DELETE" | "CONFIRM" | "CANCEL" | "RECONCILE"
+///       | "LOGIN" | "LOGOUT" | "IMPORT" | "GENERATE"
+/// before / after: JSON serializado como texto (SQLite não tem tipo Json)
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  entityId   String?
+  action     String
+  targetType String
+  targetId   String
+  summary    String?
+  before     String?
+  after      String?
+  createdAt  DateTime @default(now())
+
+  user   User?   @relation(fields: [userId], references: [id])
+  entity Entity? @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@index([entityId, createdAt])
+  @@index([targetType, targetId])
+}
+
+/// matchField: "DESCRIPTION" | "CONTACT" | "ACCOUNT" | "AMOUNT" | "CURRENCY" | "KEYWORD"
+/// operator: "CONTAINS" | "EQUALS" | "STARTS_WITH" | "GT" | "LT" | "REGEX"
+model CategorizationRule {
+  id              String   @id @default(cuid())
+  entityId        String
+  name            String
+  matchField      String
+  operator        String
+  value           String
+  setCategoryId   String?
+  setCostCenterId String?
+  setProjectId    String?
+  setTags         String? // lista separada por vírgula
+  priority        Int      @default(100)
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+
+  entity      Entity    @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  setCategory Category? @relation(fields: [setCategoryId], references: [id])
+
+  @@index([entityId, active])
+}
+
+model BalanceSnapshot {
+  id        String   @id @default(cuid())
+  accountId String
+  date      DateTime
+  balance   Decimal
+  createdAt DateTime @default(now())
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, date])
+  @@index([accountId, date])
+}
+
+/// Cenários salvos para simulação de projeção (ajustes em JSON-texto)
+model ProjectionScenario {
+  id          String   @id @default(cuid())
+  entityId    String
+  name        String
+  description String?
+  adjustments String   @default("[]") // JSON: lista de ajustes hipotéticos
+  createdAt   DateTime @default(now())
+
+  entity Entity @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@index([entityId])
+}
